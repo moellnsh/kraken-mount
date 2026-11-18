@@ -2,12 +2,14 @@
 //! FPKG: the cache is /app0: sce_sys, eboot.bin and every PRX extracted, fakelib/, kraken/ (launch.rs
 //! mounts the pkg's folder there), the two AMPR indexes; `.done` (JSON stamp, mtime = build start) last.
 //! fakelib/ (both kinds) = the game's or backport's libs, then /data/krakenmount/ampr/* copied on
-//! top; an ampr or inject_ampr change only recomposes fakelib/ (refresh_fakelib), no full rebuild.
+//! top (inject_ampr; always for a pkg); in between, the bundled DLC (dlc_emu) and PlayGo (pgo_stub)
+//! emulators when the game needs one and ships none (add_emulators). A change of the ampr files,
+//! inject_ampr or the emulator inputs only recomposes fakelib/ (refresh_fakelib), no full rebuild.
 //! /app0 is writable: files the game writes here stay across rebuilds (`.built` lists what a build
 //! made, a rebuild removes only that); purge() deletes them too.
 //! /data/krakenmount/ampr is never copied here: launch.rs mounts it as its own layer.
 use crate::ampr_index::{self, Chunk, IndexFile, Kraken};
-use crate::config::{FakelibMode, Settings};
+use crate::config::Settings;
 use crate::scan::{Kind, Source};
 use kraken_mount_pkg::{Entry, Pkg, PRead};
 use std::collections::{BTreeMap, HashSet};
@@ -24,21 +26,28 @@ pub const DONE: &str = ".done";
 const LIB_DIRS: [&str; 2] = ["fakelib2/", "fakelib/"];
 /// What the last build created, one path per line relative to the cache dir (written before `.done`).
 const BUILT: &str = ".built";
-/// What fakelib/'s ampr copies came from: `ampr_state` when composed (JSON).
+/// What fakelib/ was composed from (JSON): {"ampr": ampr_state, "emus": emu_state}.
 const AMPR_STATE: &str = ".ampr";
+/// Bundled third-party emulators (GPL-3.0, THIRD_PARTY_NOTICES), released files (ps5/build.sh checks
+/// SHA256SUMS): drakmor/dlc_emu (DLC; its 3 files go together) and drakmor/pgo_stub (PlayGo).
+const DLC_EMU_VERSION: &str = include_str!("../vendor/dlc_emu/VERSION");
+const PGO_STUB_VERSION: &str = include_str!("../vendor/pgo_stub/VERSION");
+/// (file name, contents, project, is the DLC set).
+const EMUS: [(&str, &[u8], &str, bool); 4] = [
+    ("libSceAppContent.sprx", include_bytes!("../vendor/dlc_emu/libSceAppContent.sprx"), "dlc_emu", true),
+    ("libSceNpEntitlementAccess.sprx", include_bytes!("../vendor/dlc_emu/libSceNpEntitlementAccess.sprx"), "dlc_emu", true),
+    ("libSceGameUpdate.sprx", include_bytes!("../vendor/dlc_emu/libSceGameUpdate.sprx"), "dlc_emu", true),
+    ("libScePlayGo.sprx", include_bytes!("../vendor/pgo_stub/libScePlayGo.sprx"), "pgo_stub", false),
+];
+/// dlc_emu's config at the game root: its presence asks for the DLC set.
+const DLC_INI: &str = "dlc_emu.ini";
+/// An import of libScePlayGo in a decrypted eboot.bin: its module name as a plain string.
+const PLAYGO_NEEDLE: &[u8] = b"libScePlayGo";
 /// pkg caches: the mount point for the pkg's folder at /app0/kraken (launch.rs).
 pub const PKG_MOUNT_DIR: &str = "kraken";
 /// pkg caches: one line, no newline, the .pkg relative to /app0 (`kraken/<file name>`); ng opens /app0/ + it.
 const IMAGE_FILE: &str = "kraken.image";
 const CHUNK: usize = 4 << 20;
-/// SMP sm_fakelib.c fakelib_emulator_names.
-const EMULATORS: [&str; 5] = [
-    "libSceAppContent.sprx",
-    "libSceGameUpdate.sprx",
-    "libSceNpEntitlementAccess.sprx",
-    "libScePlayGo.sprx",
-    "libSceAmpr.sprx",
-];
 
 /// The .pkg file as a kraken_mount_pkg reader (newtype: the orphan rule forbids `impl PRead for File`).
 struct Io(File);
@@ -65,10 +74,18 @@ fn vfs(e: kraken_mount_pkg::Error) -> Error {
     }
 }
 
-/// Files copied out of the pkg: sce_sys/**, eboot.bin, any *.prx / *.sprx.
+/// Files copied out of the pkg: sce_sys/**, eboot.bin, any *.prx / *.sprx, and the root-level
+/// dlc_emu.ini / playgo_stub.dat (the emulators fopen /app0/<name>).
+/// ponytail: no STAMP_V bump for the last two: an older cache lacks them loose, ng still serves them
+/// from the pkg through the index.
 fn extracted(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.starts_with("sce_sys/") || lower == "eboot.bin" || lower.ends_with(".prx") || lower.ends_with(".sprx")
+    lower.starts_with("sce_sys/")
+        || lower == "eboot.bin"
+        || lower.ends_with(".prx")
+        || lower.ends_with(".sprx")
+        || lower == DLC_INI
+        || lower == "playgo_stub.dat"
 }
 
 fn open(pkg: &Path) -> Result<(Io, Pkg)> {
@@ -126,7 +143,7 @@ fn exec_mode(path: &Path) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o777))
 }
 
-/// `e`'s Kraken blocks as index chunks.
+/// `e`'s Kraken blocks as index chunks (a sparse hole stays a zero chunk: stored_len 0).
 fn chunks(p: &Pkg, e: &Entry) -> Result<Vec<Chunk>> {
     let blocks = p.blocks(e).map_err(vfs)?;
     let mut out = Vec::with_capacity(blocks.len());
@@ -284,12 +301,76 @@ pub fn purge(keep: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn mode_name(m: FakelibMode) -> &'static str {
-    match m {
-        FakelibMode::Emulators => "emulators",
-        FakelibMode::Full => "full",
-        FakelibMode::Off => "off",
+/// `mode` with the `want` bits added, or None when none is missing (fix_access only adds bits).
+fn add_bits(mode: u32, want: u32) -> Option<u32> {
+    let mode = mode & 0o7777;
+    (mode & want != want).then_some(mode | want)
+}
+
+/// fix_access's tally: modes fixed, chmods failed and the first failure.
+#[derive(Default)]
+struct Access {
+    fixed: u64,
+    failed: u64,
+    first: Option<(PathBuf, Error)>,
+}
+
+impl Access {
+    /// Adds `dirs` to a dir, `files` to a regular file; anything else (symlinks: never followed) is skipped.
+    fn entry(&mut self, path: &Path, m: &fs::Metadata, dirs: u32, files: u32) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let want = if m.is_dir() { dirs } else if m.is_file() { files } else { return };
+        let Some(mode) = add_bits(m.mode(), want) else { return };
+        match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+            Ok(()) => self.fixed += 1,
+            Err(e) => {
+                self.failed += 1;
+                self.first.get_or_insert((path.to_path_buf(), e));
+            }
+        }
     }
+
+    /// `path` itself (lstat), then everything under it when it is a dir.
+    fn tree(&mut self, path: &Path, dirs: u32, files: u32) {
+        let Ok(m) = fs::symlink_metadata(path) else { return };
+        self.entry(path, &m, dirs, files);
+        if m.is_dir() {
+            for (p, m) in walk(path) {
+                self.entry(&p, &m, dirs, files);
+            }
+        }
+    }
+}
+
+/// Opens up `src`'s files for the game and the system services (save data, trophies), which read
+/// them with another uid than the payload. Only adds bits, only chmods when some are missing,
+/// never follows symlinks: the cache dir (dirs 0777: /app0 is writable; files +0444); a pkg's
+/// .pkg (+0444) and its folder (+0555, the /app0/kraken nullfs; ng falls back to LZ4 mode when it
+/// cannot open the .pkg); a folder game's tree (dirs +0555, files +0444). Never fails: one log
+/// line per title when something was fixed or failed (exFAT USB, read-only), with the first failure.
+/// ponytail: one lstat walk of the cache and the game folder per run (main.rs calls it once per
+/// title); a 150k-file folder costs that walk, and files added later wait for the next run.
+pub fn fix_access(src: &Source) {
+    let mut a = Access::default();
+    a.tree(&dir(&src.title_id), 0o777, 0o444);
+    match src.kind {
+        Kind::Pkg => {
+            if let Ok(m) = fs::symlink_metadata(&src.path) {
+                a.entry(&src.path, &m, 0, 0o444);
+            }
+            if let Some(parent) = src.path.parent() {
+                if let Ok(m) = fs::symlink_metadata(parent) {
+                    a.entry(parent, &m, 0o555, 0);
+                }
+            }
+        }
+        Kind::Folder(_) => a.tree(&src.path, 0o555, 0o444),
+    }
+    if a.fixed + a.failed == 0 {
+        return;
+    }
+    let first = a.first.map_or(String::new(), |(p, e)| format!("; first failure {}: {e}", p.display()));
+    log!("{}: access ({}): {} modes fixed, {} failed{first}", src.title_id, src.path.display(), a.fixed, a.failed);
 }
 
 /// The backport's lib dir in SMP order (sm_fakelib.c resolve_game_fakelib_source_for_path):
@@ -308,13 +389,17 @@ fn lib_dir(src: &Source) -> Option<PathBuf> {
     })
 }
 
-pub fn stamp(src: &Source, s: &Settings) -> serde_json::Value {
+/// The cache layout version in the stamp. 2: the pkg reader also extracts container-only sce_sys
+/// files (save_data.png, pic0/pic1, snd0.at9, trophy00.ucp, nptitle.dat, npbind.dat), and files the
+/// index cannot map are extracted; every v1 cache rebuilds once.
+const STAMP_V: u64 = 2;
+
+pub fn stamp(src: &Source, _s: &Settings) -> serde_json::Value {
     serde_json::json!({
-        "v": 1,
+        "v": STAMP_V,
         "kind": if src.kind == Kind::Pkg { "pkg" } else { "folder" },
         "source": src.path.to_string_lossy(),
         "size": src.size,
-        "game_fakelib": mode_name(s.game_fakelib),
         "backport": src.backport.as_ref().map(|b| b.to_string_lossy()),
         // Which lib dir was used: a removed or newly added fakelib/fakelib2 changes it.
         "fakelib": lib_dir(src).map(|p| p.to_string_lossy().into_owned()),
@@ -351,14 +436,110 @@ pub enum Fresh {
     Fresh,
     Missing,
     Stale(String),
-    /// Only fakelib/ is out of date (the ampr files or inject_ampr changed): refresh_fakelib.
+    /// Only fakelib/ is out of date (the ampr files, inject_ampr or emu_state changed, a legacy game_fakelib
+    /// stamp): refresh_fakelib.
     Fakelib(String),
+    /// The same game moved from this old source path (the old path is gone): relink, no rebuild.
+    Moved(PathBuf),
+}
+
+/// `.done` key (pkg only, not part of `stamp`): `pkg_id` of the .pkg the cache was built from.
+const PKG_ID: &str = "pkg_id";
+const ID_SPAN: usize = 0x10000;
+
+/// A .pkg's identity: FNV-1a 64 of its size, first 64 KiB (the FIH header), the 4 KiB CNT header
+/// (content id, digests) and last 64 KiB. ponytail: a sample, not a full hash (128 KiB read, not the
+/// whole pkg); together with the old path being gone it tells a moved pkg from another build.
+pub fn pkg_id(pkg: &Path) -> Result<String> {
+    let f = File::open(pkg)?;
+    let len = f.metadata()?.len();
+    let mut v = len.to_le_bytes().to_vec();
+    let mut feed = |b: &[u8]| v.extend_from_slice(b);
+    let mut buf = vec![0u8; ID_SPAN];
+    let head = ID_SPAN.min(len as usize);
+    f.read_exact_at(&mut buf[..head], 0)?;
+    feed(&buf[..head]);
+    let cnt = buf.get(0x58..0x60).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    if cnt.checked_add(0x1000).is_some_and(|e| e <= len) {
+        f.read_exact_at(&mut buf[..0x1000], cnt)?;
+        feed(&buf[..0x1000]);
+    }
+    let tail = ID_SPAN.min(len as usize);
+    f.read_exact_at(&mut buf[..tail], len - tail as u64)?;
+    feed(&buf[..tail]);
+    Ok(crate::register::fnv1a(&v))
+}
+
+/// `.done` key (folder only, not part of `stamp`): `folder_id` of the folder the cache was built from.
+const FOLDER_ID: &str = "folder_id";
+
+/// A folder game's identity: FNV-1a 64 of each input file's path (relative to the folder) and
+/// size, plus the bytes of every input but eboot.bin (param.json and the lib dir's files, which
+/// the cache's fakelib/ is a copy of). ponytail: eboot.bin by size only (it can be large) and no
+/// mtimes (a copy to exFAT rounds them); another dump differs in eboot.bin's size, a lib or param.json.
+fn folder_id(src: &Source, s: &Settings) -> String {
+    let mut v = Vec::new();
+    let mut feed = |b: &[u8]| v.extend_from_slice(b);
+    let eboot = src.path.join("eboot.bin");
+    let mut files = inputs(src, s);
+    files.sort();
+    for p in files {
+        let Ok(m) = fs::symlink_metadata(&p) else { continue };
+        if m.is_file() {
+            feed(p.strip_prefix(&src.path).unwrap_or(&p).to_string_lossy().as_bytes());
+            feed(&m.len().to_le_bytes());
+            if p != eboot {
+                feed(&fs::read(&p).unwrap_or_default());
+            }
+        }
+    }
+    crate::register::fnv1a(&v)
+}
+
+/// Whether stamp `new` is `old` with only the source's location changed: every key equal but
+/// "source" (and "fakelib" when it is the game's own lib dir under the moved source).
+fn only_moved(old: &serde_json::Value, new: &serde_json::Value) -> bool {
+    let (Some(from), Some(to)) = (old["source"].as_str(), new["source"].as_str()) else { return false };
+    if from == to {
+        return false;
+    }
+    new.as_object().into_iter().flatten().all(|(k, v)| match k.as_str() {
+        "source" => true,
+        "fakelib" if old.get(k) != Some(v) => {
+            let rebased = old[k].as_str().and_then(|p| p.strip_prefix(from)).map(|rest| format!("{to}{rest}"));
+            rebased.is_some() && rebased.as_deref() == v.as_str()
+        }
+        _ => old.get(k) == Some(v),
+    })
+}
+
+/// The move decision: a relink only when the stamps differ by location alone, the old source is
+/// gone (a copy while the old one still exists is a duplicate), and the files are the same (pkg:
+/// `pkg_id` equal; folder: every input older than `.done`, as after a plain move).
+fn is_move(old: &serde_json::Value, new: &serde_json::Value, old_exists: bool, same_files: impl FnOnce() -> bool) -> bool {
+    only_moved(old, new) && !old_exists && same_files()
+}
+
+/// `is_move`'s file check. ponytail: a cache built before `pkg_id` was stamped is rebuilt once
+/// when its pkg moves.
+fn same_files(src: &Source, s: &Settings, old: &serde_json::Value, done_mtime: SystemTime) -> bool {
+    if src.kind != Kind::Pkg {
+        // folder_id covers the bytes of everything a folder cache is made from (param.json, the
+        // lib dir), so a copy with new mtimes (copy, then delete the old one) still relinks.
+        return old[FOLDER_ID].as_str() == Some(folder_id(src, s).as_str());
+    }
+    // The moved .pkg itself may be newer than `.done` (a copy to another drive): its id decides;
+    // the other inputs (the backport, copied into the cache) must be older than `.done`.
+    let older = inputs(src, s).iter().filter(|p| **p != src.path).all(|p| {
+        fs::symlink_metadata(p).and_then(|m| m.modified()).is_ok_and(|m| m < done_mtime)
+    });
+    older && old[PKG_ID].as_str().is_some_and(|id| pkg_id(&src.path).ok().as_deref() == Some(id))
 }
 
 /// The ampr files fakelib/ should carry: {name: [size, mtime]} of /data/krakenmount/ampr's
-/// regular files (libkernel.sprx never copied), or null with inject_ampr off.
-fn ampr_state(s: &Settings) -> serde_json::Value {
-    if !s.inject_ampr {
+/// regular files (libkernel.sprx never copied), or null when `injects_ampr` is false.
+fn ampr_state(src: &Source, s: &Settings) -> serde_json::Value {
+    if !injects_ampr(src, s) {
         return serde_json::Value::Null;
     }
     let mut m = serde_json::Map::new();
@@ -372,9 +553,195 @@ fn ampr_state(s: &Settings) -> serde_json::Value {
     serde_json::Value::Object(m)
 }
 
+/// Whether fakelib/ gets the ampr dir's files: with inject_ampr, and always for a pkg (#73):
+/// pkg mode exists only in ampr-emu-ng, the package's own libSceAmpr.sprx cannot read the .pkg
+/// named in kraken.image.
+fn injects_ampr(src: &Source, s: &Settings) -> bool {
+    s.inject_ampr || src.kind == Kind::Pkg
+}
+
 /// libkernel.sprx from the ampr dir would replace the system one for every game: never copied.
 fn ampr_copied(name: &str) -> bool {
     !name.eq_ignore_ascii_case("libkernel.sprx")
+}
+
+/// The entry of `dir` named `name`, compared case-insensitively. Missing dir: None.
+fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
+    fs::read_dir(dir).into_iter().flatten().flatten()
+        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+        .map(|e| e.path())
+}
+
+/// Known older releases of the bundled emulators, (file name, len, crc32), each in its two builds:
+/// dlc_emu 0.1a and 0.2, pgo_stub 0.4 and 0.5. A fakelib copy matching one is upgraded.
+/// ponytail: the binaries carry no version string, so only these known releases are upgraded; any
+/// other copy (custom, the bundled release, a log build of it) is left alone: no downgrade.
+const OLD_EMUS: [(&str, u64, u32); 14] = [
+    ("libSceAppContent.sprx", 39366, 0xcb58_8874),
+    ("libSceAppContent.sprx", 31174, 0x641c_afda),
+    ("libSceNpEntitlementAccess.sprx", 37414, 0x548e_8426),
+    ("libSceNpEntitlementAccess.sprx", 33206, 0x4b1d_e94a),
+    ("libSceAppContent.sprx", 35558, 0x518e_6f93),
+    ("libSceAppContent.sprx", 28966, 0x1c74_5846),
+    ("libSceGameUpdate.sprx", 10326, 0x4820_0ddd),
+    ("libSceGameUpdate.sprx", 9110, 0x226b_c515),
+    ("libSceNpEntitlementAccess.sprx", 37750, 0xaf0f_f584),
+    ("libSceNpEntitlementAccess.sprx", 33222, 0xebad_2e15),
+    ("libScePlayGo.sprx", 17430, 0x9bdb_d12e),
+    ("libScePlayGo.sprx", 11590, 0x3163_6f06),
+    ("libScePlayGo.sprx", 20582, 0x46bc_f017),
+    ("libScePlayGo.sprx", 14390, 0xb801_64e7),
+];
+
+/// Whether `data`, a file named `name` (case-insensitive), is a known older release (OLD_EMUS).
+fn old_emu(name: &str, data: &[u8]) -> bool {
+    OLD_EMUS.iter().any(|&(n, len, crc)| {
+        n.eq_ignore_ascii_case(name) && data.len() as u64 == len && ampr_index::crc32(&[data]) == crc
+    })
+}
+
+/// old_emu for the file at `path`, read only when its size is a known one.
+fn old_emu_file(path: &Path, name: &str) -> bool {
+    let Ok(len) = fs::metadata(path).map(|m| m.len()) else { return false };
+    OLD_EMUS.iter().any(|&(n, l, _)| l == len && n.eq_ignore_ascii_case(name))
+        && fs::read(path).is_ok_and(|d| old_emu(name, &d))
+}
+
+/// ng's library file name, in the ampr dir and in a game's fakelib.
+const AMPR_LIB: &str = "libSceAmpr.sprx";
+/// ng's embedded identity, followed by its X.Y.Z version (plain bytes).
+const NG_ID: &[u8] = b"ampr-emu-ng ";
+
+/// The version text of the first `ampr-emu-ng X.Y.Z` identity of `data` that parses
+/// (crate::parse_version); None for no identity (upstream ampr_emu, anything else).
+fn ng_version(data: &[u8]) -> Option<&str> {
+    data.windows(NG_ID.len()).enumerate().filter(|(_, w)| *w == NG_ID).find_map(|(i, _)| {
+        let rest = &data[i + NG_ID.len()..];
+        let end = rest.iter().position(|b| !(b.is_ascii_digit() || *b == b'.' || *b == b'v')).unwrap_or(rest.len());
+        std::str::from_utf8(&rest[..end]).ok().filter(|v| crate::parse_version(v).is_some())
+    })
+}
+
+/// Whether the game's own ng is newer than ours (crate::newer): `game` must be an ampr-emu-ng, an
+/// `ours` without identity is older than any.
+fn game_ng_newer(game: Option<&str>, ours: Option<&str>) -> bool {
+    crate::newer(game, ours)
+}
+
+/// Whether to keep the game's or backport's libSceAmpr.sprx in `fakelib` over AMPR_DIR's: only an
+/// ampr-emu-ng strictly newer than AMPR_DIR's (logged). ponytail: a hand-placed ampr build in
+/// AMPR_DIR also loses to a newer game copy.
+fn keep_game_ng(tid: &str, fakelib: &Path) -> bool {
+    let (Some(game), Some(ours)) = (find_ci(fakelib, AMPR_LIB), find_ci(Path::new(AMPR_DIR), AMPR_LIB)) else {
+        return false;
+    };
+    let v = |p: &Path| fs::read(p).ok().and_then(|d| ng_version(&d).map(str::to_owned));
+    let (g, o) = (v(&game), v(&ours));
+    let keep = game_ng_newer(g.as_deref(), o.as_deref());
+    if keep {
+        let fmt = |v: &Option<String>| v.clone().unwrap_or_else(|| "an unknown build".into());
+        log!("{tid}: fakelib: kept the game's ampr-emu-ng {} (newer than {})", fmt(&g), fmt(&o));
+    }
+    keep
+}
+
+/// dlc_emu.ini at a folder game's root or the backport's root (a pkg's own is checked in compose_fakelib).
+/// Exact name: dlc_emu opens /app0/dlc_emu.ini, and the internal SSD is case-sensitive.
+fn dlc_ini_on_disk(src: &Source) -> bool {
+    (matches!(src.kind, Kind::Folder(_)) && src.path.join(DLC_INI).is_file())
+        || src.backport.as_ref().is_some_and(|b| b.join(DLC_INI).is_file())
+}
+
+/// The eboot.bin searched for a PlayGo import: the backport's if it has one, else the folder's,
+/// else (pkg) the cache's extracted copy.
+fn eboot(src: &Source) -> PathBuf {
+    match &src.backport {
+        Some(b) if b.join("eboot.bin").is_file() => b.join("eboot.bin"),
+        _ if src.kind == Kind::Pkg => dir(&src.title_id).join("eboot.bin"),
+        _ => src.path.join("eboot.bin"),
+    }
+}
+
+/// What the emulator choice depends on, stat only (no eboot read): null without add_emulators.
+/// ponytail: a pkg's own dlc_emu.ini is not here; a pkg change rebuilds through the stamp.
+fn emu_state(src: &Source, s: &Settings) -> serde_json::Value {
+    if !s.add_emulators {
+        return serde_json::Value::Null;
+    }
+    let eboot = fs::metadata(eboot(src)).ok().map(|m| (m.len(), m.modified().map(secs).unwrap_or(0)));
+    serde_json::json!({
+        "dlc_emu": DLC_EMU_VERSION.trim(),
+        "pgo_stub": PGO_STUB_VERSION.trim(),
+        "dlc_ini": dlc_ini_on_disk(src),
+        "eboot": eboot,
+    })
+}
+
+/// The AMPR_STATE contents for `src` now.
+fn fakelib_state(src: &Source, s: &Settings) -> serde_json::Value {
+    serde_json::json!({"ampr": ampr_state(src, s), "emus": emu_state(src, s)})
+}
+
+/// Whether `r` contains `needle` (non-empty), read in `chunk`-sized pieces that overlap by
+/// needle.len() - 1 bytes, so a match across two reads is found.
+fn contains(r: &mut impl std::io::Read, needle: &[u8], chunk: usize) -> Result<bool> {
+    let keep = needle.len().saturating_sub(1);
+    let mut buf = vec![0u8; chunk + keep];
+    let mut have = 0;
+    loop {
+        let n = match r.read(&mut buf[have..]) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            r => r?,
+        };
+        if n == 0 {
+            return Ok(false);
+        }
+        let end = have + n;
+        if buf[..end].windows(needle.len()).any(|w| w == needle) {
+            return Ok(true);
+        }
+        let k = keep.min(end);
+        buf.copy_within(end - k..end, 0);
+        have = k;
+    }
+}
+
+/// Whether the game imports libScePlayGo. ponytail: only eboot.bin is searched, a PlayGo import in
+/// another prx module is missed; an encrypted eboot never matches (no stub, the safe side).
+/// A missing eboot: false. A read error: logged with the title id and path, None (taken as false,
+/// not memoized).
+fn wants_playgo(src: &Source) -> Option<bool> {
+    let path = eboot(src);
+    let found = File::open(&path).and_then(|mut f| contains(&mut f, PLAYGO_NEEDLE, CHUNK));
+    match found {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(false),
+        Err(e) => {
+            log!("{}: {}: PlayGo check: {e}", src.title_id, path.display());
+            None
+        }
+    }
+}
+
+/// wants_playgo, memoized in AMPR_STATE's "playgo" as [len, mtime secs, result] of the eboot:
+/// `had` is the previous AMPR_STATE, `state` the one being written (gets the memo).
+/// ponytail: an eboot rewritten with the same size and second keeps the old result.
+fn wants_playgo_memo(src: &Source, had: &serde_json::Value, state: &mut serde_json::Value) -> bool {
+    let Some((len, mtime)) = fs::metadata(eboot(src)).ok().map(|m| (m.len(), m.modified().map(secs).unwrap_or(0))) else {
+        return wants_playgo(src).unwrap_or(false);
+    };
+    let old = &had["playgo"];
+    if old[0].as_u64() == Some(len) && old[1].as_u64() == Some(mtime) {
+        if let Some(b) = old[2].as_bool() {
+            state["playgo"] = old.clone();
+            return b;
+        }
+    }
+    let b = wants_playgo(src);
+    if let Some(b) = b {
+        state["playgo"] = serde_json::json!([len, mtime, b]);
+    }
+    b.unwrap_or(false)
 }
 
 pub fn check(src: &Source, s: &Settings) -> Fresh {
@@ -383,6 +750,18 @@ pub fn check(src: &Source, s: &Settings) -> Fresh {
     let old: serde_json::Value =
         fs::read(&done).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let new = stamp(src, s);
+    // An older layout rebuilds, moved or not (only_moved would refuse it too: "v" differs).
+    if old.get("v") != new.get("v") {
+        return Fresh::Stale(format!("cache layout v{} -> v{STAMP_V}", old.get("v").unwrap_or(&serde_json::Value::Null)));
+    }
+    if old.get("source") != new.get("source") {
+        if let Some(from) = old["source"].as_str().map(PathBuf::from) {
+            let exists = fs::symlink_metadata(&from).is_ok();
+            if is_move(&old, &new, exists, || same_files(src, s, &old, done_mtime)) {
+                return Fresh::Moved(from);
+            }
+        }
+    }
     for (k, v) in new.as_object().into_iter().flatten() {
         if old.get(k) != Some(v) {
             return Fresh::Stale(format!("{k} changed"));
@@ -402,26 +781,36 @@ pub fn check(src: &Source, s: &Settings) -> Fresh {
             return Fresh::Stale(format!("{} changed", p.display()));
         }
     }
+    // A `.done` from before the game_fakelib setting was removed: emulators/off filtered fakelib/.
+    // refresh_fakelib recomposes it in full and rewrites `.done` without the key; "full" is fresh.
+    if old.get("game_fakelib").is_some_and(|m| m != "full") {
+        return Fresh::Fakelib("game_fakelib setting removed".into());
+    }
     let had: serde_json::Value = fs::read(dir(&src.title_id).join(AMPR_STATE))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    if had != ampr_state(s) {
-        return Fresh::Fakelib(format!("{AMPR_DIR} or inject_ampr changed"));
+    // An older `.ampr` (ampr files only, no "emus") differs too: every cache refreshes once, which
+    // also drops a libSceSaveData.native.sprx that an older build copied (keep_game_lib).
+    // Only "ampr" and "emus" count: the "playgo" memo never triggers a refresh.
+    let new = fakelib_state(src, s);
+    if ["ampr", "emus"].iter().any(|&k| had.get(k) != new.get(k)) {
+        return Fresh::Fakelib(format!("{AMPR_DIR}, inject_ampr or the bundled emulators changed"));
     }
     Fresh::Fresh
 }
 
-/// Whether fakelib file `name` goes into the cache's fakelib/ (`all`: a backport lib dir or a game's
-/// fakelib2, which SMP uses as-is).
-fn keep_fakelib(name: &str, s: &Settings, all: bool) -> bool {
+/// Whether fakelib file `name` goes into the cache's fakelib/: everything but libkernel.sprx.
+fn keep_fakelib(name: &str) -> bool {
     !name.eq_ignore_ascii_case("libkernel.sprx")
-        && (all
-            || match s.game_fakelib {
-                FakelibMode::Full => true,
-                FakelibMode::Off => false,
-                FakelibMode::Emulators => EMULATORS.iter().any(|k| name.eq_ignore_ascii_case(k)),
-            })
+}
+
+/// keep_fakelib for the game's own lib dir, also without libSceSaveData.native.sprx: it breaks
+/// saves (#68: CE-107098-5 until removed; #64: ShadowMount+ "full" fails, "emulators only" works).
+/// ponytail: a backport's lib dir and a game's fakelib2/ keep it (keep_fakelib): both are deliberate
+/// overrides, used as-is.
+fn keep_game_lib(name: &str) -> bool {
+    keep_fakelib(name) && !name.eq_ignore_ascii_case("libSceSaveData.native.sprx")
 }
 
 /// Copies the regular files directly in `from` that pass `keep` into `to`, 0777.
@@ -443,9 +832,51 @@ fn loose(path: String, size: u64) -> IndexFile {
     IndexFile { path, size, chunks: None }
 }
 
+/// The bundled emulators (EMUS) into `fakelib`: a file of that name the game or backport ships is
+/// upgraded when it is a known older release (OLD_EMUS), else left alone; a missing one is added
+/// when wanted (dlc_emu: `dlc`; pgo_stub: `playgo()`, called only then). The dlc_emu set is one
+/// unit: if any of its files is not a known older release, none of the three is touched (no mixed
+/// set). pgo_stub goes per file.
+fn add_emus(tid: &str, fakelib: &Path, dlc: bool, mut playgo: impl FnMut() -> bool) -> Result<()> {
+    // Per entry: None = missing, Some((path, known old, the bundled file itself)).
+    let found: Vec<_> = EMUS.iter().map(|&(name, data, ..)| find_ci(fakelib, name).map(|p| {
+        let old = old_emu_file(&p, name);
+        let current = !old && fs::read(&p).is_ok_and(|b| b == data);
+        (p, old, current)
+    })).collect();
+    // A copy of the bundled release fits the set too: only other content keeps the game's set.
+    let dlc_kept = EMUS.iter().zip(&found).any(|(e, f)| e.3 && f.as_ref().is_some_and(|(_, old, cur)| !old && !cur));
+    if dlc_kept {
+        log!("{tid}: fakelib: kept the game's dlc_emu files (not a known release)");
+    }
+    for (&(name, data, from, is_dlc), f) in EMUS.iter().zip(found) {
+        if is_dlc && dlc_kept {
+            continue;
+        }
+        let version = if is_dlc { DLC_EMU_VERSION } else { PGO_STUB_VERSION }.trim();
+        let (dest, what) = match f {
+            Some((have, true, _)) => (have, "upgraded"),
+            Some(_) => continue,
+            // The eboot is read only when still needed.
+            None if (if is_dlc { dlc } else { playgo() }) => (fakelib.join(name), "added"),
+            None => continue,
+        };
+        fs::write(&dest, data)?;
+        exec_mode(&dest)?;
+        log!("{tid}: fakelib: {what} {name} ({from} {version})");
+    }
+    Ok(())
+}
+
 /// fakelib/ from scratch: the backport's lib dir (all files) if any, else the game's own (pkg:
-/// extracted from `pkg`; folder: copied), filtered by game_fakelib; then the ampr files on top
-/// (inject_ampr). All 0777. Writes AMPR_STATE.
+/// extracted from `pkg`; folder: copied), all of it but libSceSaveData.native.sprx; libkernel.sprx
+/// never; then each bundled emulator (EMUS) the game needs and fakelib/ lacks (add_emulators: the
+/// DLC set for a dlc_emu.ini at the game or backport root, pgo_stub for a PlayGo import in
+/// eboot.bin, memoized in AMPR_STATE), never over a file of that name unless it is a known older
+/// release (add_emus: OLD_EMUS, then upgraded; the dlc_emu set as one unit); then the ampr files on
+/// top (inject_ampr, always for a pkg), except over the game's own newer ampr-emu-ng. All 0777.
+/// Writes AMPR_STATE. Freshness needs no new state: the game's libs
+/// are inputs (pkg: stamp), AMPR_DIR is ampr_state, the bundled versions are emu_state.
 fn compose_fakelib(src: &Source, s: &Settings, pkg: Option<(&Io, &Pkg)>) -> Result<()> {
     let dir = dir(&src.title_id);
     let fakelib = dir.join("fakelib");
@@ -454,9 +885,8 @@ fn compose_fakelib(src: &Source, s: &Settings, pkg: Option<(&Io, &Pkg)>) -> Resu
         _ => {}
     }
     fs::create_dir_all(&fakelib)?;
-    let all_game_libs = |two: bool| two && s.game_fakelib != FakelibMode::Off;
     if let Some(bp) = bp_lib(src) {
-        copy_flat(&bp, &fakelib, |n| keep_fakelib(n, s, true))?;
+        copy_flat(&bp, &fakelib, keep_fakelib)?;
     } else if let Some((io, p)) = pkg {
         // SMP order inside the game: fakelib2/ (used as-is) wins over fakelib/.
         let game_lib = if p.files().any(|e| e.path.to_ascii_lowercase().starts_with(LIB_DIRS[0])) {
@@ -464,25 +894,40 @@ fn compose_fakelib(src: &Source, s: &Settings, pkg: Option<(&Io, &Pkg)>) -> Resu
         } else {
             LIB_DIRS[1]
         };
-        let two = game_lib == LIB_DIRS[0];
         let mut buf = vec![0u8; CHUNK];
         for e in p.files().filter(|e| !e.is_dir) {
             let lower = e.path.to_ascii_lowercase();
             let Some(name) = lower.strip_prefix(game_lib) else { continue };
             let name = &e.path[e.path.len() - name.len()..];
-            if !name.contains('/') && keep_fakelib(name, s, all_game_libs(two)) {
+            if !name.contains('/') && (if game_lib == LIB_DIRS[0] { keep_fakelib(name) } else { keep_game_lib(name) }) {
                 extract(p, io, &e, &fakelib.join(name), &mut buf)?;
             }
         }
     } else if let Some(lib) = lib_dir(src) {
-        let two = lib.file_name().is_some_and(|n| n == "fakelib2");
-        copy_flat(&lib, &fakelib, |n| keep_fakelib(n, s, all_game_libs(two)))?;
+        let keep = if lib.ends_with("fakelib2") { keep_fakelib } else { keep_game_lib };
+        copy_flat(&lib, &fakelib, keep)?;
     }
     // Our ampr-emu-ng on top of whatever the game or backport ships (its own libSceAmpr.sprx included).
-    if s.inject_ampr {
-        copy_flat(Path::new(AMPR_DIR), &fakelib, ampr_copied)?;
+    // State read before the copy: a file replaced mid-copy (ampr auto-update) then differs at the
+    // next check and refreshes fakelib again, instead of being recorded as already copied.
+    let mut state = fakelib_state(src, s);
+    let had: serde_json::Value =
+        fs::read(dir.join(AMPR_STATE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // An unused memo is kept: it is keyed by the eboot's size and mtime.
+    if had.get("playgo").is_some() {
+        state["playgo"] = had["playgo"].clone();
     }
-    fs::write(dir.join(AMPR_STATE), ampr_state(s).to_string())
+    if s.add_emulators {
+        let dlc = dlc_ini_on_disk(src)
+            || pkg.is_some_and(|(_, p)| p.files().any(|e| !e.is_dir && e.path == DLC_INI));
+        add_emus(&src.title_id, &fakelib, dlc, || wants_playgo_memo(src, &had, &mut state))?;
+    }
+    if injects_ampr(src, s) {
+        // No ng downgrade: the game's own newer ampr-emu-ng stays.
+        let keep = keep_game_ng(&src.title_id, &fakelib);
+        copy_flat(Path::new(AMPR_DIR), &fakelib, |n| ampr_copied(n) && !(keep && n.eq_ignore_ascii_case(AMPR_LIB)))?;
+    }
+    fs::write(dir.join(AMPR_STATE), state.to_string())
 }
 
 /// Recomposes only fakelib/ (Fresh::Fakelib): no extraction besides a pkg's own fakelib, no
@@ -491,11 +936,19 @@ fn compose_fakelib(src: &Source, s: &Settings, pkg: Option<(&Io, &Pkg)>) -> Resu
 pub fn refresh_fakelib(src: &Source, s: &Settings) -> Result<()> {
     log!("{}: refreshing {}", src.title_id, dir(&src.title_id).join("fakelib").display());
     let pkg = if src.kind == Kind::Pkg { Some(open(&src.path)?) } else { None };
-    compose_fakelib(src, s, pkg.as_ref().map(|(io, p)| (io, p))).map_err(|e| {
-        let e = Error::new(e.kind(), format!("{} ({}): fakelib refresh: {e}", src.title_id, src.path.display()));
-        log!("{e}");
-        e
-    })
+    compose_fakelib(src, s, pkg.as_ref().map(|(io, p)| (io, p)))
+        .and_then(|()| {
+            // check() matched the stamp and inputs: the current stamp with `.done`'s own mtime
+            // (drops a legacy game_fakelib key, keeps the input checks).
+            let d = dir(&src.title_id);
+            let mtime = fs::metadata(d.join(DONE))?.modified()?;
+            write_done(&d, src, s, mtime)
+        })
+        .map_err(|e| {
+            let e = Error::new(e.kind(), format!("{} ({}): fakelib refresh: {e}", src.title_id, src.path.display()));
+            log!("{e}");
+            e
+        })
 }
 
 /// Always rebuilds `src`'s cache. Errors carry the title id and source path and are logged.
@@ -535,10 +988,42 @@ fn finish(dir: &Path, src: &Source, s: &Settings, start: SystemTime, before: &Ha
 }
 
 /// Writes `.done` with mtime `start`, so an input changed during the build is newer than it.
+/// A pkg's stamp also gets its `pkg_id` (for `is_move`; check() ignores the extra key).
 fn write_done(dir: &Path, src: &Source, s: &Settings, start: SystemTime) -> Result<()> {
     let done = dir.join(DONE);
-    fs::write(&done, stamp(src, s).to_string())?;
+    let mut st = stamp(src, s);
+    st[if src.kind == Kind::Pkg { PKG_ID } else { FOLDER_ID }] =
+        if src.kind == Kind::Pkg { pkg_id(&src.path)? } else { folder_id(src, s) }.into();
+    fs::write(&done, st.to_string())?;
     File::options().write(true).open(&done)?.set_modified(start)
+}
+
+/// Fresh::Moved: points the cache at `src`, the same game moved from `from`, without a rebuild.
+/// pkg: new stamp source, kraken.image rewritten when the file name changed, `.done` mtime now
+/// (the moved .pkg may be newer than the old `.done`; its pkg_id matched); extracted files and the
+/// indexes stay (ng checks the pkg's size only, not its mtime). Folder: new stamp, `.done` mtime
+/// now; main.rs remounts /system_ex/app/<TID>. Errors carry the title id and both paths.
+pub fn relink(src: &Source, s: &Settings, from: &Path) -> Result<()> {
+    let d = dir(&src.title_id);
+    log!("{}: moved {} -> {}; relinking {}", src.title_id, from.display(), src.path.display(), d.display());
+    let r = (|| {
+        if src.kind == Kind::Pkg {
+            let name = src.path.file_name().and_then(|n| n.to_str());
+            let name = name.ok_or_else(|| bad(format!("{}: file name is not UTF-8", src.path.display())))?;
+            let image = format!("{PKG_MOUNT_DIR}/{name}");
+            if fs::read_to_string(d.join(IMAGE_FILE)).ok().as_deref() != Some(image.as_str()) {
+                fs::write(d.join(IMAGE_FILE), image)?;
+            }
+        }
+        // `.done` mtime now: the moved inputs may be newer than the old one (a copy). A legacy
+        // game_fakelib `.done` never gets here: it has no pkg_id/folder_id, so it is never a move.
+        write_done(&d, src, s, SystemTime::now())
+    })();
+    r.map_err(|e| {
+        let e = Error::new(e.kind(), format!("{} ({} -> {}): relink: {e}", src.title_id, from.display(), src.path.display()));
+        log!("{e}");
+        e
+    })
 }
 
 fn build_inner(src: &Source, s: &Settings, before: &HashSet<PathBuf>) -> Result<()> {
@@ -549,6 +1034,8 @@ fn build_inner(src: &Source, s: &Settings, before: &HashSet<PathBuf>) -> Result<
     let pkg = if is_pkg { Some(open(&src.path)?) } else { None };
     if let Some((io, p)) = &pkg {
         let mut buf = vec![0u8; CHUNK];
+        // (files, bytes) extracted because the index cannot map them, sparse ones aside (logged each).
+        let mut unpackable = (0u64, 0u64);
         for e in p.files().filter(|e| !e.is_dir) {
             let lower = e.path.to_ascii_lowercase();
             // dump-forge always puts a fresh ampr_emu.index (loose files only) into a pkg: ours replaces it.
@@ -566,13 +1053,41 @@ fn build_inner(src: &Source, s: &Settings, before: &HashSet<PathBuf>) -> Result<
             if LIB_DIRS.iter().any(|d| lower.starts_with(d)) {
                 continue;
             }
-            let chunks = if extracted(e.path) {
-                extract(p, io, &e, &dir.join(e.path), &mut buf)?;
+            // A file stays in the pkg when the index can describe its blocks (a sparse hole is a
+            // zero chunk, ampr_index). ponytail: any other file is extracted whole to the internal
+            // SSD (its size, holes included): sparse holes off its 256 KiB block grid, or a short
+            // compressed block running past its end (packers such as ps5-dump-forge put several
+            // small files in one block; issue #52: Astro Bot, 4668 of 156246 files, 19 MB).
+            let packed = if extracted(e.path) {
                 None
             } else {
-                Some(chunks(p, &e)?)
+                // blocks() refuses (Unsupported only) a file whose data starts inside a block
+                // shared with the file before it: extracted too, read_at decodes it.
+                let c = if p.blocks(&e).is_ok() { Some(chunks(p, &e)?) } else { None };
+                if let Some(c) = c.filter(|c| ampr_index::packable(e.size, c)) {
+                    Some(c)
+                } else if p.has_sparse(&e) {
+                    log!("{}: {}: sparse holes off the 256 KiB grid, extracting {} bytes", src.title_id, e.path, e.size);
+                    None
+                } else {
+                    unpackable.0 += 1;
+                    unpackable.1 += e.size;
+                    None
+                }
             };
-            files.insert(lower, IndexFile { path: e.path.to_string(), size: e.size, chunks });
+            if packed.is_none() {
+                extract(p, io, &e, &dir.join(e.path), &mut buf)?;
+            }
+            files.insert(lower, IndexFile { path: e.path.to_string(), size: e.size, chunks: packed });
+        }
+        if unpackable.0 > 0 {
+            log!(
+                "{}: {} files in compressed blocks the index cannot map (shared or short), extracted {} bytes from {}",
+                src.title_id,
+                unpackable.0,
+                unpackable.1,
+                src.path.display()
+            );
         }
     }
     compose_fakelib(src, s, pkg.as_ref().map(|(io, p)| (io, p)))?;

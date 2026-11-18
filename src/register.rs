@@ -10,9 +10,9 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 const APP_BASE: &str = "/user/app";
 const SYSTEM_EX_APP: &str = "/system_ex/app";
@@ -32,16 +32,43 @@ fn ctx<T>(r: io::Result<T>, what: impl FnOnce() -> String) -> io::Result<T> {
     r.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", what())))
 }
 
+/// SMP copy_param_json_rewrite: the first `upgradable` becomes `standard` (applicationDrmType),
+/// so the system does not treat the title as an upgradable (disc/patch) app. True when patched.
+fn patch_param_json(buf: &mut Vec<u8>) -> bool {
+    const FROM: &[u8] = b"upgradable";
+    let Some(i) = buf.windows(FROM.len()).position(|w| w == FROM) else { return false };
+    buf.splice(i..i + FROM.len(), b"standard".iter().copied());
+    true
+}
+
+/// One staged file: overwritten when present, then 0666, since fs::copy keeps the source's mode
+/// and a 0600 file from a game folder would stay unreadable for the trophy and save services.
+/// A file named param.json gets patch_param_json (only these staged copies, never the game's).
+fn copy_file(title_id: &str, src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if src.file_name().is_some_and(|n| n == "param.json") {
+        let mut buf = fs::read(src)?;
+        let patched = patch_param_json(&mut buf);
+        fs::write(dst, &buf)?;
+        if patched {
+            log!("{title_id}: param.json patched: {}", dst.display());
+        }
+    } else {
+        fs::copy(src, dst)?;
+    }
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o666))
+}
+
 /// Recursive copy, like SMP copy_dir: existing files are overwritten.
-fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_dir(title_id: &str, src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for e in fs::read_dir(src)? {
         let e = e?;
         let (s, d) = (e.path(), dst.join(e.file_name()));
         if e.file_type()?.is_dir() {
-            copy_dir(&s, &d)?;
+            copy_dir(title_id, &s, &d)?;
         } else {
-            fs::copy(&s, &d)?;
+            copy_file(title_id, &s, &d)?;
         }
     }
     Ok(())
@@ -57,7 +84,7 @@ fn is_appmeta_file(name: &str) -> bool {
 }
 
 /// Top-level param.json, param.sfo, *.png, *.dds, *.at9 from sce_sys into /user/appmeta/<TID>.
-fn copy_appmeta(src_sce_sys: &Path, dst: &Path) -> io::Result<()> {
+fn copy_appmeta(title_id: &str, src_sce_sys: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for e in fs::read_dir(src_sce_sys)? {
         let e = e?;
@@ -66,21 +93,32 @@ fn copy_appmeta(src_sce_sys: &Path, dst: &Path) -> io::Result<()> {
         if !is_appmeta_file(name_str) || !e.file_type()?.is_file() {
             continue;
         }
-        fs::copy(e.path(), dst.join(&name))?;
+        copy_file(title_id, &e.path(), &dst.join(&name))?;
     }
     Ok(())
 }
 
 /// SMP update_trophy_metadata: copy npbind.dat files and param.json to
 /// /system_data/priv/appmeta/<TID> when present in the source and absent at the destination.
+/// One already there is not overwritten, but gets +0444 when a read bit is missing, so the
+/// trophy service (another uid) can read it.
 fn update_trophy_metadata(title_id: &str, src_sce_sys: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let base = Path::new(TROPHY_BASE).join(title_id);
     fs::create_dir_all(base.join("trophy2"))?;
     fs::create_dir_all(base.join("uds"))?;
     for rel in ["trophy2/npbind.dat", "uds/npbind.dat", "param.json"] {
         let (s, d) = (src_sce_sys.join(rel), base.join(rel));
-        if s.exists() && !d.exists() {
-            ctx(fs::copy(&s, &d), || format!("copy {} -> {}", s.display(), d.display()))?;
+        if !s.exists() {
+            continue;
+        }
+        match fs::metadata(&d) {
+            Err(_) => ctx(copy_file(title_id, &s, &d), || format!("copy {} -> {}", s.display(), d.display()))?,
+            Ok(m) if m.is_file() && m.mode() & 0o444 != 0o444 => {
+                let mode = fs::Permissions::from_mode((m.mode() & 0o7777) | 0o444);
+                ctx(fs::set_permissions(&d, mode), || format!("chmod {}", d.display()))?;
+            }
+            Ok(_) => {}
         }
     }
     Ok(())
@@ -157,7 +195,17 @@ pub fn unmount_title(tid: &str) -> io::Result<()> {
     }
 }
 
-/// SMP mount_title_nullfs: `src` must be a dir with eboot.bin or eboot2.bin; mkdir
+/// SMP remount_system_ex: nmount(MNT_UPDATE) of /system_ex without MNT_RDONLY makes it writable.
+/// ponytail: the device and options are SMP's (also etaHEN's, kstuff-lite's); no other layout is tried.
+fn remount_system_ex() -> io::Result<()> {
+    let opts = [
+        ("from", Some("/dev/ssd0.system_ex")), ("fspath", Some("/system_ex")), ("fstype", Some("exfatfs")),
+        ("large", Some("yes")), ("timezone", Some("static")), ("async", None), ("ignoreacl", None),
+    ];
+    crate::sys::nmount_opt(&opts, libc::MNT_UPDATE as i32)
+}
+
+/// SMP mount_title_nullfs: `src` must be a dir with eboot.bin or eboot2.bin; mkdir -p
 /// /system_ex/app/<TID> 0755, then nmount(fstype=nullfs, from, fspath, flags 0). Any other
 /// mount at the target (another tool's copy, a stale nullfs of a rebuilt cache, an old
 /// backport unionfs) is unmounted first.
@@ -170,7 +218,19 @@ fn mount_title_nullfs(title_id: &str, src: &str) -> io::Result<()> {
         return Err(err(format!("nullfs source {src} has no eboot.bin/eboot2.bin")));
     }
     let dst = format!("{SYSTEM_EX_APP}/{title_id}");
-    match fs::DirBuilder::new().mode(0o755).create(&dst) {
+    // Recursive: SMP mkdirs /system_ex/app at start-up. Still EEXIST for a file or a dead mount.
+    let mk = || fs::DirBuilder::new().mode(0o755).recursive(true).create(&dst);
+    let made = match mk() {
+        // /system_ex is read-only until a tool remounts it (etaHEN, SMP and kstuff-lite do at
+        // start-up, elfldr does not). An existing title dir never gets here: mkdir says EEXIST first.
+        Err(e) if e.raw_os_error() == Some(libc::EROFS) => {
+            log!("{title_id}: mkdir {dst}: {e}; remounting /system_ex read-write");
+            ctx(remount_system_ex(), || "remount /system_ex".to_string())?;
+            mk()
+        }
+        r => r,
+    };
+    match made {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::AlreadyExists => match fs::metadata(&dst) {
             Ok(m) if !m.is_dir() => return Err(err(format!("mount target {dst} is not a directory"))),
@@ -312,6 +372,17 @@ pub fn uninstall(tid: &str) -> io::Result<()> {
     if rc == 0 { Ok(()) } else { Err(err(format!("sceAppInstUtilAppUnInstall({tid}): {rc:#x}"))) }
 }
 
+/// After an uninstall the title must count as unregistered: is_registered searches app.db as
+/// bytes, and a deleted row can survive in a free page. Removing the staged
+/// /user/app/<TID>/sce_sys/param.json makes it false, so a returning source registers in full.
+pub fn forget(tid: &str) {
+    let p = Path::new(APP_BASE).join(tid).join("sce_sys/param.json");
+    match fs::remove_file(&p) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => log!("{tid}: remove {}: {e}", p.display()),
+        _ => {}
+    }
+}
+
 /// sceAppInstUtilAppInstallTitleDir(tid, "/user/app/", NULL); 0 and 0x80990002 are success.
 fn install_title_dir(title_id: &str) -> io::Result<()> {
     let f = match INSTALL_FN.get_or_init(resolve_install) {
@@ -345,23 +416,92 @@ pub fn register(title_id: &str, app0: &Path, sce_sys: &Path, backport: Option<&P
 fn register_inner(title_id: &str, app0: &Path, sce_sys: &Path, backport: Option<&Path>) -> io::Result<()> {
     let app_dir = Path::new(APP_BASE).join(title_id);
     let user_sce_sys = app_dir.join("sce_sys");
-    ctx(copy_dir(sce_sys, &user_sce_sys), || {
+    ctx(copy_dir(title_id, sce_sys, &user_sce_sys), || {
         format!("copy {} -> {}", sce_sys.display(), user_sce_sys.display())
     })?;
     let (icon_src, icon_dst) = (sce_sys.join("icon0.png"), app_dir.join("icon0.png"));
-    ctx(fs::copy(&icon_src, &icon_dst), || {
+    ctx(copy_file(title_id, &icon_src, &icon_dst), || {
         format!("copy {} -> {}", icon_src.display(), icon_dst.display())
     })?;
     let appmeta = Path::new(APPMETA_BASE).join(title_id);
-    ctx(copy_appmeta(sce_sys, &appmeta), || format!("appmeta -> {}", appmeta.display()))?;
+    ctx(copy_appmeta(title_id, sce_sys, &appmeta), || format!("appmeta -> {}", appmeta.display()))?;
     ctx(update_trophy_metadata(title_id, sce_sys), || "trophy metadata".into())?;
     mount_inner(title_id, app0, backport, false)?;
-    install_title_dir(title_id)
+    install_title_dir(title_id)?;
+    // ponytail: SMP's fixed 200 ms (sm_install.c) for the install's app.db row to land; a row
+    // not there yet is caught by the next run's already-registered pass or the next game exit.
+    spawn_snd0info(title_id, 200);
+    Ok(())
+}
+
+/// `set_snd0info` on its own thread after `delay_ms`, so a busy app.db (up to 3 s) does not hold
+/// the caller (scan thread, launch watcher); APP_DB_LOCK still serializes the writes.
+pub fn spawn_snd0info(title_id: &str, delay_ms: u64) {
+    let tid = title_id.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        set_snd0info(&tid);
+    });
+}
+
+/// Ok when the home-screen title looks like one Kraken Mount staged; Err(path) when the path
+/// shows a real install: /user/app/<TID>/app.pkg, a copy on an M.2 drive
+/// (/mnt/ext{0,1}/user/app/<TID>), or no /user/app/<TID>/sce_sys/param.json (we write one).
+/// ponytail: a layout heuristic, not an app.db lookup; an install laid out like ours reads as ours.
+pub fn is_ours(title_id: &str) -> Result<(), PathBuf> {
+    is_ours_in(Path::new("/"), title_id)
+}
+
+/// `is_ours` under `root` (a fake tree in tests).
+fn is_ours_in(root: &Path, title_id: &str) -> Result<(), PathBuf> {
+    let app = root.join("user/app").join(title_id);
+    for p in [app.join("app.pkg"), root.join("mnt/ext0/user/app").join(title_id),
+        root.join("mnt/ext1/user/app").join(title_id)]
+    {
+        // Only ENOENT/ENOTDIR is "absent": a stat error (a drive that answers badly) protects.
+        if !matches!(fs::symlink_metadata(&p), Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))) {
+            return Err(p);
+        }
+    }
+    if !app.join("sce_sys/param.json").is_file() {
+        return Err(app);
+    }
+    Ok(())
+}
+
+extern "C" {
+    /// ps5/appdb.c: one statement with ?1 = `arg`; rows changed, or -1 with the error in `err`.
+    fn km_sqlite_exec1(path: *const c_char, sql: *const c_char, arg: *const c_char, err: *mut c_char, errlen: usize) -> i32;
+}
+
+/// The scan thread and the launch watcher both write app.db.
+static APP_DB_LOCK: Mutex<()> = Mutex::new(());
+
+/// SMP update_snd0info (sm_appdb.c): point app.db's snd0info at /user/appmeta/<TID>/snd0.at9 so
+/// the home screen plays the title sound. Only when that file exists; errors are logged only.
+pub fn set_snd0info(title_id: &str) {
+    if !Path::new(APPMETA_BASE).join(title_id).join("snd0.at9").is_file() {
+        return;
+    }
+    const SQL: &str = "UPDATE tbl_contentinfo SET snd0info = '/user/appmeta/' || ?1 || '/snd0.at9' \
+        WHERE titleId = ?1 AND snd0info IS NOT '/user/appmeta/' || ?1 || '/snd0.at9'";
+    let (Ok(path), Ok(sql), Ok(tid)) = (CString::new(APP_DB), CString::new(SQL), CString::new(title_id)) else {
+        return;
+    };
+    let mut msg = [0 as c_char; 256];
+    let _guard = APP_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let rows = unsafe { km_sqlite_exec1(path.as_ptr(), sql.as_ptr(), tid.as_ptr(), msg.as_mut_ptr(), msg.len()) };
+    if rows > 0 {
+        log!("{title_id}: snd0info set ({rows} row(s))");
+    } else if rows < 0 {
+        let e = unsafe { CStr::from_ptr(msg.as_ptr()) }.to_string_lossy();
+        log!("{title_id}: snd0info update in {APP_DB} failed: {e}");
+    }
 }
 
 /// True when the title is on the home screen already: /user/app/<TID>/sce_sys/param.json,
 /// /user/appmeta/<TID>/param.json, and the title id in app.db (SMP checks app.db + is_installed).
-/// ponytail: app.db is searched for the TID bytes, no sqlite; a deleted row still in a free page
+/// ponytail: app.db is searched for the TID bytes, no SELECT; a deleted row still in a free page
 /// reads as registered (a rebuild re-registers). Unreadable app.db = not registered.
 pub fn is_registered(title_id: &str) -> bool {
     if !Path::new(APP_BASE).join(title_id).join("sce_sys/param.json").is_file()
@@ -382,6 +522,13 @@ pub fn is_registered(title_id: &str) -> bool {
 /// title already registered; a no-op when it is mounted (it is gone after a reboot).
 pub fn mount(title_id: &str, app0: &Path, backport: Option<&Path>) -> io::Result<()> {
     ctx(mount_inner(title_id, app0, backport, true), || format!("mount {title_id} ({})", app0.display()))
+}
+
+/// `mount` for a moved folder game: the whole stack is redone on the new `app0` even when the
+/// backport overlay on top is current (the nullfs under it still shows the old folder). Never
+/// MNT_FORCE: a running game's stack fails with EBUSY.
+pub fn remount(title_id: &str, app0: &Path, backport: Option<&Path>) -> io::Result<()> {
+    ctx(mount_inner(title_id, app0, backport, false), || format!("remount {title_id} ({})", app0.display()))
 }
 
 /// `keep_active`: keep a live overlay of the same backport (fresh cache). A full register
@@ -428,7 +575,7 @@ fn tile_param_json(port: u16) -> Vec<u8> {
 }
 
 /// FNV-1a 64, hex.
-fn fnv1a(bytes: &[u8]) -> String {
+pub(crate) fn fnv1a(bytes: &[u8]) -> String {
     let h = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
         (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
     });
